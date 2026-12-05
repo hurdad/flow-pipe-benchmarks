@@ -5,13 +5,16 @@ usage() {
   cat <<'USAGE'
 Usage: convert_tbl_to_csv.sh --input <tbl_dir> --output <csv_dir> [--input-delim <char>] [--output-delim <char>]
 
-Converts TPC-H .tbl files (pipe-delimited with trailing delimiter) into delimited text files.
+Converts TPC-H .tbl files (pipe-delimited with a trailing delimiter) into
+<table>.csv files without the trailing delimiter. The output stays
+pipe-delimited by default: TPC-H comments can contain commas, and every
+benchmark engine reads '|'.
 
 Options:
   --input         Directory containing .tbl files.
   --output        Directory where converted files will be written.
   --input-delim   Input delimiter character. Defaults to '|'.
-  --output-delim  Output delimiter character. Defaults to ','.
+  --output-delim  Output delimiter character. Defaults to '|'.
   -h, --help      Show this help message.
 USAGE
 }
@@ -19,7 +22,7 @@ USAGE
 input_dir=""
 output_dir=""
 input_delim="|"
-output_delim=","
+output_delim="|"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -87,6 +90,10 @@ for tbl_file in "${files[@]}"; do
       OFS = output_delim
     }
     {
+      # Drop the trailing delimiter dbgen writes after the last column.
+      if (substr($0, length($0), 1) == input_delim) {
+        $0 = substr($0, 1, length($0) - 1)
+      }
       $1 = $1
       print
     }

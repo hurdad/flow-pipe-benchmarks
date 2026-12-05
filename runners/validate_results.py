@@ -1,232 +1,181 @@
+"""Check that every engine produced the same answer.
+
+    python -m runners.validate_results --scale 1                 # everything found
+    python -m runners.validate_results --scale 1 --pipeline tpch_q1
+
+Queries: each engine's result must have the same columns, the same rows
+(matched on the query's key columns) and numeric values equal within a
+relative tolerance (engines sum doubles in different orders).
+
+csv_to_parquet: each engine's Parquet must hold every table with the TPC-H
+column names, the expected types (dates as date32, ints, doubles,
+strings) and the same row count as the input CSV.
+"""
+
+from __future__ import annotations
+
 import argparse
+import math
 import sys
-from dataclasses import dataclass
-from functools import reduce
-from typing import Dict, List
+from pathlib import Path
 
-from pyspark.sql import SparkSession
-from pyspark.sql.functions import abs as abs_, col, lit
-from pyspark.sql.types import NumericType
+import pyarrow as pa
+import pyarrow.csv as pcsv
+import pyarrow.parquet as pq
 
+from runners import engines
+from runners.tpch import TABLES, Layout, schema
 
-@dataclass(frozen=True)
-class PipelineValidationConfig:
-    flowpipe_output: str
-    spark_output: str
-    key_columns: List[str]
+KEY_COLUMNS: dict[str, list[str]] = {
+    "tpch_q1": ["l_returnflag", "l_linestatus"],
+    "tpch_q6": [],
+    "tpch_q14": [],
+}
 
-
-PIPELINE_CONFIGS: Dict[str, PipelineValidationConfig] = {
-    "tpch_q1": PipelineValidationConfig(
-        flowpipe_output="data/tpch/sf10-results/tpch_q1.parquet",
-        spark_output="data/tpch/sf10-results/tpch_q1",
-        key_columns=["l_returnflag", "l_linestatus"],
-    ),
-    "tpch_q6": PipelineValidationConfig(
-        flowpipe_output="data/tpch/sf10-results/tpch_q6.parquet",
-        spark_output="data/tpch/sf10-results/tpch_q6",
-        key_columns=[],
-    ),
-    "tpch_q14": PipelineValidationConfig(
-        flowpipe_output="data/tpch/sf10-results/tpch_q14.parquet",
-        spark_output="data/tpch/sf10-results/tpch_q14",
-        key_columns=[],
-    ),
+_ARROW_TYPES = {
+    "int32": pa.int32(),
+    "int64": pa.int64(),
+    "double": pa.float64(),
+    "string": pa.string(),
+    "date": pa.date32(),
 }
 
 
-def _prefixed_dataframe(df, prefix: str, key_columns: List[str]):
-    for column in df.columns:
-        if column not in key_columns:
-            df = df.withColumnRenamed(column, f"{prefix}{column}")
-    return df
+def read_result(path: Path) -> pa.Table:
+    """A query result: one CSV file with a header, or (Spark) a directory of
+    part-*.csv files each with a header."""
+    files = sorted(path.glob("part-*.csv")) if path.is_dir() else [path]
+    tables = [pcsv.read_csv(f) for f in files]
+    tables = [t for t in tables if t.num_columns]
+    if not tables:
+        raise ValueError(f"no CSV result in {path}")
+    return pa.concat_tables([_normalize(t) for t in tables])
 
 
-def _numeric_columns(df) -> List[str]:
-    return [
-        field.name
-        for field in df.schema.fields
-        if isinstance(field.dataType, NumericType)
-    ]
+def _normalize(table: pa.Table) -> pa.Table:
+    # Engines differ in string vs large_string, decimal vs double for
+    # constants: compare on plain types.
+    fields = []
+    for f in table.schema:
+        t = f.type
+        if pa.types.is_large_string(t) or pa.types.is_string_view(t):
+            t = pa.string()
+        elif pa.types.is_decimal(t) or pa.types.is_floating(t):
+            t = pa.float64()
+        elif pa.types.is_integer(t):
+            t = pa.int64()
+        fields.append(pa.field(f.name, t))
+    return table.cast(pa.schema(fields))
 
 
-def _compare_single_row(
-    flowpipe_df,
-    spark_df,
-    tolerance: float,
-) -> bool:
-    flowpipe_count = flowpipe_df.count()
-    spark_count = spark_df.count()
-    if flowpipe_count != 1 or spark_count != 1:
-        print(
-            "Expected exactly one row in each result set but found "
-            f"flowpipe={flowpipe_count}, spark={spark_count}."
-        )
-        return False
+def compare_tables(a: pa.Table, b: pa.Table, keys: list[str], rel_tol: float) -> list[str]:
+    """Differences between two query results (empty list = equal)."""
+    problems: list[str] = []
+    a, b = _normalize(a), _normalize(b)
+    if set(a.column_names) != set(b.column_names):
+        return [f"columns differ: {sorted(a.column_names)} vs {sorted(b.column_names)}"]
+    if a.num_rows != b.num_rows:
+        return [f"row counts differ: {a.num_rows} vs {b.num_rows}"]
+    if keys:
+        a = a.sort_by([(k, "ascending") for k in keys])
+        b = b.sort_by([(k, "ascending") for k in keys])
+    b = b.select(a.column_names)
+    for name in a.column_names:
+        av, bv = a[name].to_pylist(), b[name].to_pylist()
+        for i, (x, y) in enumerate(zip(av, bv, strict=True)):
+            if x is None or y is None:
+                if x is not y:
+                    problems.append(f"{name}[{i}]: {x!r} vs {y!r}")
+            elif isinstance(x, float) or isinstance(y, float):
+                if not math.isclose(float(x), float(y), rel_tol=rel_tol, abs_tol=1e-9):
+                    problems.append(f"{name}[{i}]: {x!r} vs {y!r}")
+            elif x != y:
+                problems.append(f"{name}[{i}]: {x!r} vs {y!r}")
+    return problems
 
-    flowpipe_row = flowpipe_df.collect()[0].asDict()
-    spark_row = spark_df.collect()[0].asDict()
 
-    numeric_columns = set(_numeric_columns(flowpipe_df))
-    for column, value in flowpipe_row.items():
-        other_value = spark_row.get(column)
-        if value is None and other_value is None:
+def count_csv_rows(path: Path) -> int:
+    with path.open("rb") as handle:
+        return sum(1 for line in handle if line.strip())
+
+
+def check_csv_to_parquet(layout: Layout, engine: str, csv_rows: dict[str, int]) -> list[str]:
+    problems = []
+    out_dir = engines.output_path(layout, engine, "csv_to_parquet")
+    for table in TABLES:
+        # flow-pipe and DuckDB write <table>.parquet, Spark a <table>/ directory.
+        candidates = [out_dir / f"{table}.parquet", out_dir / table]
+        path = next((c for c in candidates if c.exists()), None)
+        if path is None:
+            problems.append(f"{table}: no output in {out_dir}")
             continue
-        if column in numeric_columns:
-            if value is None or other_value is None:
-                print(f"Mismatch in column '{column}': {value} != {other_value}")
-                return False
-            if abs(value - other_value) > tolerance:
-                print(
-                    f"Mismatch in column '{column}': "
-                    f"{value} != {other_value} (tolerance {tolerance})."
-                )
-                return False
-        else:
-            if value != other_value:
-                print(f"Mismatch in column '{column}': {value} != {other_value}")
-                return False
-
-    return True
-
-
-def _compare_with_keys(
-    flowpipe_df,
-    spark_df,
-    key_columns: List[str],
-    tolerance: float,
-    sample_limit: int,
-) -> bool:
-    flowpipe_marked = flowpipe_df.withColumn("_flowpipe_present", lit(1))
-    spark_marked = spark_df.withColumn("_spark_present", lit(1))
-
-    flowpipe_prefixed = _prefixed_dataframe(flowpipe_marked, "flow_", key_columns)
-    spark_prefixed = _prefixed_dataframe(spark_marked, "spark_", key_columns)
-
-    joined = flowpipe_prefixed.join(spark_prefixed, on=key_columns, how="full")
-    missing_rows = joined.filter(
-        col("_flowpipe_present").isNull() | col("_spark_present").isNull()
-    )
-    missing_count = missing_rows.count()
-    if missing_count:
-        print(f"Found {missing_count} unmatched rows between Flow-Pipe and Spark.")
-        missing_rows.show(sample_limit, truncate=False)
-        return False
-
-    numeric_columns = set(_numeric_columns(flowpipe_df))
-
-    comparisons = []
-    for column in flowpipe_df.columns:
-        if column in key_columns:
+        t = pq.read_table(path)
+        expected = schema()[table]
+        names = [c for c, _ in expected]
+        if t.column_names != names:
+            problems.append(f"{table}: columns {t.column_names} != {names}")
             continue
-        flow_column = col(f"flow_{column}")
-        spark_column = col(f"spark_{column}")
-        if column in numeric_columns:
-            comparison = (
-                (flow_column.isNull() & spark_column.isNull())
-                | (abs_(flow_column - spark_column) <= tolerance)
-            )
-        else:
-            comparison = (
-                flow_column.isNull() & spark_column.isNull()
-            ) | (flow_column == spark_column)
-        comparisons.append(comparison)
-
-    if not comparisons:
-        return True
-
-    matches_all = reduce(lambda left, right: left & right, comparisons)
-    mismatches = joined.filter(~matches_all)
-    mismatch_count = mismatches.count()
-    if mismatch_count:
-        print(
-            "Detected mismatched rows between Flow-Pipe and Spark results: "
-            f"{mismatch_count}."
-        )
-        mismatches.show(sample_limit, truncate=False)
-        return False
-
-    return True
+        for (col, typ), field in zip(expected, t.schema, strict=True):
+            want = _ARROW_TYPES[typ]
+            got = field.type
+            if pa.types.is_large_string(got):
+                got = pa.string()
+            if got != want:
+                problems.append(f"{table}.{col}: type {field.type} != {want}")
+        if t.num_rows != csv_rows[table]:
+            problems.append(f"{table}: {t.num_rows} rows, CSV has {csv_rows[table]}")
+    return problems
 
 
-def compare_results(
-    pipeline: str,
-    flowpipe_output: str,
-    spark_output: str,
-    tolerance: float,
-    sample_limit: int,
-) -> bool:
-    config = PIPELINE_CONFIGS[pipeline]
-    spark = SparkSession.builder.appName(f"validate-{pipeline}").getOrCreate()
+def validate(layout: Layout, pipelines: list[str], engine_list: list[str], rel_tol: float) -> bool:
+    """True if every comparison passed and at least one was made."""
+    ok = True
+    checked = 0
+    for pipeline in pipelines:
+        present = [e for e in engine_list if engines.output_path(layout, e, pipeline).exists()]
+        if len(present) < (1 if pipeline == "csv_to_parquet" else 2):
+            print(f"{pipeline}: skipped (outputs found for: {', '.join(present) or 'none'})")
+            continue
+        if pipeline == "csv_to_parquet":
+            csv_rows = {t: count_csv_rows(layout.csv(t)) for t in TABLES}
+            for e in present:
+                problems = check_csv_to_parquet(layout, e, csv_rows)
+                status = "OK" if not problems else "FAIL"
+                print(f"{pipeline} [{e}]: {status}")
+                checked += 1
+                for p in problems[:20]:
+                    print(f"  {p}")
+                ok &= not problems
+            continue
+        reference_engine = present[0]
+        reference = read_result(engines.output_path(layout, reference_engine, pipeline))
+        for e in present[1:]:
+            other = read_result(engines.output_path(layout, e, pipeline))
+            problems = compare_tables(reference, other, KEY_COLUMNS[pipeline], rel_tol)
+            status = "OK" if not problems else "FAIL"
+            print(f"{pipeline} [{reference_engine} vs {e}]: {status} ({reference.num_rows} rows)")
+            checked += 1
+            for p in problems[:20]:
+                print(f"  {p}")
+            ok &= not problems
+    if not checked:
+        print("nothing to validate: no engine outputs found")
+    return ok and checked > 0
 
-    flowpipe_df = spark.read.parquet(flowpipe_output)
-    spark_df = spark.read.parquet(spark_output)
 
-    flowpipe_columns = set(flowpipe_df.columns)
-    spark_columns = set(spark_df.columns)
-    if flowpipe_columns != spark_columns:
-        print("Column mismatch between Flow-Pipe and Spark outputs.")
-        print(f"Flow-Pipe columns: {sorted(flowpipe_columns)}")
-        print(f"Spark columns: {sorted(spark_columns)}")
-        spark.stop()
-        return False
-
-    if config.key_columns:
-        result = _compare_with_keys(
-            flowpipe_df,
-            spark_df,
-            config.key_columns,
-            tolerance,
-            sample_limit,
-        )
-    else:
-        result = _compare_single_row(flowpipe_df, spark_df, tolerance)
-
-    spark.stop()
-    return result
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Validate Flow-Pipe and Spark output parity"
-    )
-    parser.add_argument(
-        "--pipeline",
-        choices=sorted(PIPELINE_CONFIGS.keys()),
-        required=True,
-        help="Pipeline name to validate",
-    )
-    parser.add_argument("--flowpipe-output", help="Flow-Pipe output path")
-    parser.add_argument("--spark-output", help="Spark output path")
-    parser.add_argument(
-        "--tolerance",
-        type=float,
-        default=1e-6,
-        help="Numeric tolerance for comparisons",
-    )
-    parser.add_argument(
-        "--sample-limit",
-        type=int,
-        default=5,
-        help="Rows to display when mismatches are found",
-    )
-    args = parser.parse_args()
-
-    config = PIPELINE_CONFIGS[args.pipeline]
-    flowpipe_output = args.flowpipe_output or config.flowpipe_output
-    spark_output = args.spark_output or config.spark_output
-
-    if not compare_results(
-        args.pipeline,
-        flowpipe_output,
-        spark_output,
-        args.tolerance,
-        args.sample_limit,
-    ):
-        sys.exit(1)
-
-    print("Validation successful: Flow-Pipe and Spark outputs match.")
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Validate that engines agree")
+    parser.add_argument("--scale", default="1")
+    parser.add_argument("--data-dir", default="data/tpch")
+    parser.add_argument("--pipeline", action="append", choices=engines.PIPELINES)
+    parser.add_argument("--engine", action="append", choices=engines.ENGINES)
+    parser.add_argument("--rel-tol", type=float, default=1e-9)
+    args = parser.parse_args(argv)
+    layout = Layout(Path(args.data_dir).resolve(), str(args.scale))
+    ok = validate(layout, args.pipeline or list(engines.PIPELINES), args.engine or list(engines.ENGINES), args.rel_tol)
+    print("Validation " + ("passed" if ok else "FAILED"))
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

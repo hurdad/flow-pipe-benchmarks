@@ -1,7 +1,12 @@
+# TPC-H data is generated locally with tpch-dbgen (scripts/generate_tpch.sh),
+# converted to pipe-delimited CSV (scripts/convert_tbl_to_csv.sh) and to the
+# canonical Parquet the queries read (scripts/prepare_parquet.py).
 datasets:
-  - name: tpch-sf10
-    format: csv
-    scale_factor: 10
-    source: tpch-dbgen
-    location: s3://flowpipe-bench/tpch/sf10
+  - name: tpch
+    source: tpch-dbgen (github.com/electrum/tpch-dbgen, pinned in scripts/generate_tpch.sh)
+    scale_factors: [1, 10]
     schema: schemas/tpch.yaml
+    layout:
+      csv: data/tpch/sf<N>/<table>.csv
+      parquet: data/tpch/sf<N>-parquet/<table>.parquet
+      engine_outputs: data/tpch/sf<N>-out/<engine>/<pipeline>

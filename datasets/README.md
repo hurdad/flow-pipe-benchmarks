@@ -1,25 +1,25 @@
 # Datasets
 
-This folder documents the datasets used by the benchmark suite. Dataset metadata lives in `datasets/manifest.yaml`, including the logical name, expected format, and source location.
-
-## TPC-H (sf10)
-
-The default dataset is `tpch-sf10`, generated via `tpch-dbgen` at scale factor 10. Use the helper scripts to generate and convert the data locally:
+TPC-H, generated locally with tpch-dbgen at a chosen scale factor (default
+1). Metadata is in `datasets/manifest.yaml`, the schema in
+`schemas/tpch.yaml`.
 
 ```bash
-scripts/generate_tpch.sh --scale 10
-scripts/generate_tpch.sh --scale 10 --chunks 8
-scripts/convert_tbl_to_csv.sh --input data/tpch/sf10 --output data/tpch/sf10
+scripts/generate_tpch.sh --scale 1
+scripts/convert_tbl_to_csv.sh --input data/tpch/sf1 --output data/tpch/sf1
+python scripts/prepare_parquet.py --scale 1
 ```
 
-The conversion script removes the trailing delimiter from `.tbl` files and writes CSV output.
+`convert_tbl_to_csv.sh` removes dbgen's trailing `|` and keeps the data
+pipe-delimited (TPC-H comments contain commas). `prepare_parquet.py`
+writes the canonical Parquet copy every query reads.
 
-## Updating dataset locations
+| Path | Contents |
+|---|---|
+| `data/tpch/sf<N>/<table>.csv` | CSV, input of the write benchmark |
+| `data/tpch/sf<N>-parquet/<table>.parquet` | canonical Parquet, input of the queries |
+| `data/tpch/sf<N>-out/<engine>/<pipeline>/` | each engine's output |
 
-Benchmark pipelines assume the following default paths:
-
-- CSV: `data/tpch/sf10`
-- Parquet: `data/tpch/sf10-parquet`
-- Results: `data/tpch/sf10-results`
-
-If you store data elsewhere, update the pipeline configuration or supply overrides when invoking the runner (`--input-base`, `--output-base`, `--lineitem`, etc.).
+`--data-dir` (and `DATA_DIR` for docker compose) moves all of it, e.g.
+to a larger disk. `--chunks` on `generate_tpch.sh` generates very large
+scales in parallel pieces; the benchmarks read the unchunked layout.

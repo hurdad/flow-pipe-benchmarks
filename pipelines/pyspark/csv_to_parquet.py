@@ -1,4 +1,5 @@
 import argparse
+
 from pyspark.sql import SparkSession
 from pyspark.sql.types import (
     DateType,
@@ -138,7 +139,7 @@ def main():
             spark.read.format("csv")
             .option("delimiter", args.delimiter)
             .option("header", "false")
-            .option("mode", "DROPMALFORMED")
+            .option("mode", "FAILFAST")
             .schema(schema)
             .load(input_path)
         )

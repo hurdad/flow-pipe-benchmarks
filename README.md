@@ -1,83 +1,105 @@
 # Flow-Pipe Benchmarks
 
-This repository contains benchmark definitions and runnable pipelines used to compare Flow-Pipe and Apache Spark on a shared workload suite. It includes TPC-H query workloads and a batch ETL conversion pipeline, plus scripts to generate datasets and collect run-time metrics.
+[![CI](https://github.com/hurdad/flow-pipe-benchmarks/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hurdad/flow-pipe-benchmarks/actions/workflows/ci.yml)
 
-## Repository layout
+TPC-H workloads run on three engines with the same data, threads and
+container limits, and the results checked against each other:
 
-- `benchmarks/`: Benchmark definitions (workload, dataset, warmup + measured runs).
-- `pipelines/flowpipe/`: Flow-Pipe pipeline specs for TPC-H queries and ETL.
-- `pipelines/pyspark/`: PySpark pipeline implementations of the same workloads.
-- `runners/`: CLI utilities for building commands and collecting metrics.
-- `datasets/`: Dataset manifest and guidance for data generation.
-- `schemas/`: Dataset schemas (TPC-H).
-- `configs/`: Hardware/engine configuration templates.
-- `docs/`: Methodology, reproduction steps, and policies.
-- `scripts/`: Helpers for generating and converting TPC-H data.
-- `docker/`: Container images for Flow-Pipe, Spark, and the benchmark runner.
+| Engine | How the workload runs |
+|---|---|
+| **flow-pipe** | `flow_runtime` with the [stage plugins](https://github.com/hurdad/flow-pipe-stage-plugins): `parquet_arrow_source` → `arrow_acero_transform` (Arrow Acero) → `csv_arrow_sink` |
+| **DuckDB** | the TPC-H SQL in `pipelines/duckdb/` |
+| **PySpark** | the scripts in `pipelines/pyspark/`, `local[N]` |
 
-## Quick start
+## Benchmarks
 
-1. **Prepare data** (TPC-H scale factor 10 by default):
+| Benchmark | Pipeline | What it measures |
+|---|---|---|
+| `batch-etl-csv-to-parquet` | `csv_to_parquet` | **Write**: all 8 tables from dbgen CSV (pipe-delimited) to Snappy Parquet with the TPC-H schema |
+| `tpch-q1` | `tpch_q1` | Scan + filter + group-by aggregate over lineitem |
+| `tpch-q6` | `tpch_q6` | Selective filter + one aggregate over lineitem |
+| `tpch-q14` | `tpch_q14` | Filter lineitem, join part, aggregate |
 
-   ```bash
-   scripts/generate_tpch.sh --scale 10
-   # Optional: generate data in 8 chunks
-   scripts/generate_tpch.sh --scale 10 --chunks 8
-   scripts/convert_tbl_to_csv.sh --input data/tpch/sf10 --output data/tpch/sf10
-   ```
+The queries read the same canonical Parquet files and write their result
+as CSV. Every engine's output is checked afterwards
+(`runners/validate_results.py`): query results must match across engines,
+and each engine's Parquet must have every table with the right types and
+row counts.
 
-2. **Convert CSV to Parquet** (Spark example):
+## Latest results
 
-   ```bash
-   python -m runners.run_spark --pipeline csv_to_parquet
-   ```
+[docs/results/sf1.md](docs/results/sf1.md): TPC-H SF1, warm and cold page
+cache, all three engines.
 
-3. **Run a benchmark** (example: TPC-H Q6 on Flow-Pipe):
+## Quick start (Docker, SF1)
 
-   ```bash
-   python -m runners.run_benchmark --benchmark tpch-q6 --engine flowpipe
-   ```
+Everything runs in one image (`docker/runner.Dockerfile`): flow-pipe and
+its plugins, DuckDB, PySpark on OpenJDK 21, and dbgen's build tools.
 
-4. **Inspect results** in `results/` (JSON with timing, peak RSS, and throughput).
+```bash
+export UID GID=$(id -g)
+export DATA_DIR=/data/flow-pipe-benchmarks/data   # a big, fast disk; default ./data
+export CPUS=8 MEMORY=32g                          # container limits
+dc="docker compose -f docker/docker-compose.yaml"
 
-For detailed guidance, see the documentation in `docs/`.
+$dc build
 
-## Run benchmarks in Docker
+# 1. Data: dbgen -> pipe-delimited CSV -> canonical Parquet
+$dc run --rm runner bash -c '
+  scripts/generate_tpch.sh --scale 1 &&
+  scripts/convert_tbl_to_csv.sh --input data/tpch/sf1 --output data/tpch/sf1 &&
+  rm -f data/tpch/sf1/*.tbl &&
+  python scripts/prepare_parquet.py --scale 1'
 
-The repository ships with container images for the benchmark runner, Flow-Pipe, and Spark. Build the runner image and execute benchmarks inside the container while using the bundled engine binaries.
+# 2. Benchmarks: every benchmark on every engine, warm and cold page cache
+#    (1 warmup + 5 measured runs each)
+$dc run --rm runner python -m runners.run_benchmark --benchmark all --engine all --scale 1 --threads 8
 
-1. **Build the benchmark runner image**:
+# 3. Check the engines agree, then summarize
+$dc run --rm runner python -m runners.validate_results --scale 1
+$dc run --rm runner python -m runners.report --scale 1 > results/sf1/REPORT.md
+```
 
-   ```bash
-   docker compose -f docker/docker-compose.yaml build runner
-   ```
+Use `--scale 10` for SF10. `--engine` and `--benchmark` are repeatable;
+`--warmup` / `--measured` override the run counts in `benchmarks/*.yaml`;
+`--cache warm` or `--cache cold` runs one cache mode only. Cold runs evict
+the input files from the page cache before every run.
 
-2. **Run a Flow-Pipe benchmark in Docker**:
+## Layout
 
-   ```bash
-   docker compose -f docker/docker-compose.yaml run --rm runner \
-     --benchmark tpch-q6 \
-     --engine flowpipe \
-     --flowpipe-command-template /opt/flow-pipe/bin/flow-pipe
-   ```
+```
+benchmarks/          benchmark definitions (pipeline, warmup/measured runs)
+pipelines/flowpipe/  flow-pipe query flows (templates; csv_to_parquet is generated from schemas/tpch.yaml)
+pipelines/duckdb/    DuckDB SQL
+pipelines/pyspark/   PySpark scripts
+runners/             run_benchmark, engines (command builders), validate_results, report
+schemas/tpch.yaml    TPC-H schema used by every engine
+scripts/             generate_tpch.sh, convert_tbl_to_csv.sh, prepare_parquet.py
+docker/              runner image and compose file
+docs/                methodology, fairness policy, reproduction, hardware
+```
 
-3. **Run a Spark benchmark in Docker**:
+Data: `data/tpch/sf<N>/` (CSV), `data/tpch/sf<N>-parquet/` (canonical
+Parquet), `data/tpch/sf<N>-out/<engine>/<pipeline>/` (outputs). Results:
+`results/sf<N>/<benchmark>-<engine>-<warm|cold>.json` and engine logs in
+`results/sf<N>/logs/`.
 
-   ```bash
-   docker compose -f docker/docker-compose.yaml run --rm runner \
-     --benchmark tpch-q6 \
-     --engine spark \
-     --spark-submit /opt/spark/bin/spark-submit \
-     --spark-master local[*]
-   ```
+## What to keep in mind when reading results
 
-The `docker-compose.yaml` mounts the repository into `/workspace` so datasets and results are stored on the host. Use the same data generation scripts before running the containerized benchmarks.
+See [docs/fairness-policy.md](docs/fairness-policy.md). In short: same
+inputs, same thread count, same container limits, warm and cold page
+cache reported separately, process start-up included (Spark's JVM start is part of its time). The
+flow-pipe query flows hold each input table in memory as one Arrow table
+(a flow-pipe transform has no end-of-input signal, so the aggregation
+runs once over the whole table), while DuckDB and Spark stream; peak
+memory reflects that.
 
-## Benchmarks included
+## Development
 
-- `batch-etl-csv-to-parquet`
-- `tpch-q1`
-- `tpch-q6`
-- `tpch-q14`
+```bash
+pip install -r requirements-dev.txt
+ruff check . && ruff format --check . && pytest -q
+```
 
-Refer to `benchmarks/` for the full YAML definitions.
+CI runs the same checks plus an SF0.01 run of every benchmark on every
+engine, validated, in the runner image.

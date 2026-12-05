@@ -1,44 +1,47 @@
-queues:
-  - name: lineitem_rows
-    capacity: 256
+# TPC-H Q6 on flow-pipe: Parquet -> Arrow Acero -> CSV.
+# runners/engines.py fills in ${lineitem} and ${output}. See tpch_q1.yaml
+# for why the source emits one table.
+name: tpch-q6
+execution:
+  mode: EXECUTION_MODE_JOB
 
-  - name: q6_result
-    capacity: 32
+queues:
+  - name: lineitem
+    capacity: 2
+  - name: result
+    capacity: 2
 
 stages:
-  - name: lineitem_reader
+  - name: read_lineitem
     type: parquet_arrow_source
-    threads: 2
-    output_queue: lineitem_rows
-    config:
-      path: "data/tpch/sf10-parquet/lineitem.parquet"
-      common:
-        filesystem: FILE_SYSTEM_LOCAL
-        compression: COMPRESSION_AUTO
-
-  - name: q6_query
-    type: datafusion_sql_transform
-    threads: 4
-    input_queues:
-      - queue: lineitem_rows
-        table: lineitem
-    output_queue: q6_result
-    config:
-      sql: |
-        SELECT
-          sum(l_extendedprice * l_discount) AS revenue
-        FROM lineitem
-        WHERE l_shipdate >= DATE '1994-01-01'
-          AND l_shipdate < DATE '1995-01-01'
-          AND l_discount BETWEEN 0.05 AND 0.07
-          AND l_quantity < 24
-
-  - name: q6_writer
-    type: parquet_arrow_sink
     threads: 1
-    input_queue: q6_result
+    output_queue: lineitem
     config:
-      path: "data/tpch/sf10-results/tpch_q6.parquet"
-      common:
-        filesystem: FILE_SYSTEM_LOCAL
-        compression: COMPRESSION_SNAPPY
+      path: "${lineitem}"
+      output_type: OUTPUT_TYPE_TABLE
+      columns: [l_shipdate, l_discount, l_quantity, l_extendedprice]
+
+  - name: q6
+    type: arrow_acero_transform
+    threads: 1
+    input_queue: lineitem
+    output_queue: result
+    config:
+      output_type: OUTPUT_TYPE_TABLE
+      steps:
+        - filter:
+            expr: >-
+              l_shipdate >= date '1994-01-01' AND l_shipdate < date '1995-01-01'
+              AND l_discount BETWEEN 0.05 AND 0.07 AND l_quantity < 24
+        - aggregate:
+            aggregates:
+              - {function: sum, expr: "l_extendedprice * l_discount", name: revenue}
+
+  - name: write_result
+    type: csv_arrow_sink
+    threads: 1
+    input_queue: result
+    config:
+      path: "${output}"
+      write_options:
+        include_header: true

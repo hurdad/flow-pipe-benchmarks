@@ -1,6 +1,8 @@
 import argparse
+
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import avg, col, count, lit, sum as sum_
+from pyspark.sql.functions import avg, col, count, lit
+from pyspark.sql.functions import sum as sum_
 from pyspark.sql.types import (
     DateType,
     DoubleType,
@@ -68,9 +70,7 @@ def main():
             sum_("l_quantity").alias("sum_qty"),
             sum_("l_extendedprice").alias("sum_base_price"),
             sum_(col("l_extendedprice") * (1 - col("l_discount"))).alias("sum_disc_price"),
-            sum_(col("l_extendedprice") * (1 - col("l_discount")) * (1 + col("l_tax"))).alias(
-                "sum_charge"
-            ),
+            sum_(col("l_extendedprice") * (1 - col("l_discount")) * (1 + col("l_tax"))).alias("sum_charge"),
             avg("l_quantity").alias("avg_qty"),
             avg("l_extendedprice").alias("avg_price"),
             avg("l_discount").alias("avg_disc"),
@@ -82,7 +82,8 @@ def main():
     if args.output_format == "parquet":
         result.write.mode("overwrite").parquet(args.output)
     else:
-        result.write.mode("overwrite").option("header", True).csv(args.output)
+        # One part file: the result is a few rows.
+        result.coalesce(1).write.mode("overwrite").option("header", True).csv(args.output)
 
     spark.stop()
 

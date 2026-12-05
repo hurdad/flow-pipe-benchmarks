@@ -1,26 +1,25 @@
+# Usage (from the repo root):
+#   docker compose -f docker/docker-compose.yaml build
+#   docker compose -f docker/docker-compose.yaml run --rm runner scripts/generate_tpch.sh --scale 1
+#   docker compose -f docker/docker-compose.yaml run --rm runner \
+#     python -m runners.run_benchmark --benchmark all --engine all --scale 1
+#
+# DATA_DIR (default ../data) holds the TPC-H data and engine outputs;
+# put it on a large, fast disk for SF10+. CPUS/MEMORY cap the container,
+# and the runner gives every engine the same thread count.
 services:
   runner:
     build:
       context: ..
       dockerfile: docker/runner.Dockerfile
+      args:
+        PLUGINS_IMAGE: ${PLUGINS_IMAGE:-ghcr.io/hurdad/flow-pipe-stage-plugins-runtime:main}
+    image: flow-pipe-benchmarks-runner:local
+    user: "${UID:-1000}:${GID:-1000}"
     working_dir: /workspace
+    cpus: ${CPUS:-8}
+    mem_limit: ${MEMORY:-32g}
+    memswap_limit: ${MEMORY:-32g}
     volumes:
       - ..:/workspace
-    entrypoint: ["python", "-m", "runners.run_benchmark"]
-
-  flowpipe:
-    build:
-      context: ..
-      dockerfile: docker/flowpipe.Dockerfile
-    working_dir: /workspace
-    volumes:
-      - ..:/workspace
-
-  spark:
-    build:
-      context: ..
-      dockerfile: docker/spark.Dockerfile
-    working_dir: /workspace
-    volumes:
-      - ..:/workspace
-    entrypoint: ["spark-submit"]
+      - ${DATA_DIR:-../data}:/workspace/data

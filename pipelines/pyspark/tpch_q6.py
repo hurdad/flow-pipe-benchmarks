@@ -1,6 +1,8 @@
 import argparse
+
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, lit, sum as sum_
+from pyspark.sql.functions import col, lit
+from pyspark.sql.functions import sum as sum_
 from pyspark.sql.types import (
     DateType,
     DoubleType,
@@ -72,7 +74,8 @@ def main():
     if args.output_format == "parquet":
         result.write.mode("overwrite").parquet(args.output)
     else:
-        result.write.mode("overwrite").option("header", True).csv(args.output)
+        # One part file: the result is a few rows.
+        result.coalesce(1).write.mode("overwrite").option("header", True).csv(args.output)
 
     spark.stop()
 

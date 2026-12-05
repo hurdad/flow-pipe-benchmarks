@@ -1,15 +1,9 @@
 name: batch-etl-csv-to-parquet
+description: "Write benchmark: all 8 TPC-H tables from dbgen CSV (pipe-delimited) to Snappy Parquet with the TPC-H schema."
 
-dataset: tpch-sf10
-
+# Scale factor and data location come from the command line
+# (run_benchmark --scale, --data-dir); every engine reads the same files.
 pipeline: csv_to_parquet
-
-metrics:
-  - throughput_rows
-  - throughput_mb
-  - cpu_percent
-  - peak_rss
-  - stage_latency
 
 runs:
   warmup: 1

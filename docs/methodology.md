@@ -1,34 +1,44 @@
 # Methodology
 
-This benchmark suite measures end-to-end execution time, peak memory usage, and input throughput for a fixed set of pipelines. Results are captured in JSON to make comparison and aggregation straightforward.
+## Workloads
 
-## Workload definition
+`benchmarks/*.yaml` names the pipeline and the warmup / measured run
+counts. Scale factor, data location and threads come from the command
+line, so the same definitions run at SF0.01 in CI and SF1/SF10 on real
+hardware.
 
-Each workload is defined in `benchmarks/*.yaml` with:
+## Execution
 
-- A logical name
-- The dataset to use
-- The pipeline name
-- Warmup + measured run counts
+For each benchmark and engine, `runners/run_benchmark.py`:
 
-## Execution flow
+1. builds the engine command (`runners/engines.py`): renders the flow-pipe
+   flow or DuckDB SQL, or the spark-submit arguments;
+2. checks the inputs exist;
+3. for each cache mode (`--cache warm|cold|both`, default both), runs the
+   warmup runs, then the measured runs, deleting the outputs before each
+   one; in cold mode it evicts the inputs from the page cache before each
+   measured run and checks they are gone (`runners/page_cache.py`); a
+   non-zero exit stops the benchmark and prints the log;
+4. writes `results/sf<N>/<benchmark>-<engine>-<cache>.json` with every run
+   (including how much of the input was cached when it started), the
+   medians, the command, environment, versions and output size.
 
-1. Resolve the pipeline for the selected engine (Flow-Pipe or Spark).
-2. Construct the engine-specific command.
-3. Execute warmup runs without recording results.
-4. Execute measured runs and record metrics.
+## Metrics
 
-## Metrics collected
+From `runners/collect_metrics.py`:
 
-Metrics are collected by `runners/collect_metrics.py`:
+- `duration_s` – wall time of the process.
+- `cpu_s` – user + system CPU time of the process tree (getrusage).
+- `peak_rss_mb` – largest sum of RSS over the process tree, sampled every
+  100 ms.
+- `input_bytes`, `throughput_mb_s` – size of the files the pipeline reads,
+  and that size divided by the duration.
 
-- **Duration** (`duration_s`): Wall-clock time for each run.
-- **Peak RSS** (`peak_rss_mb`): Maximum resident set size across the process tree.
-- **Input bytes** (`input_bytes`): Sum of input file sizes used for throughput estimation.
-- **Throughput** (`throughput_mb_s`): Input bytes divided by duration.
+`runners/report.py` turns the JSON into a Markdown table of medians.
 
-These values are stored in the output JSON for each run.
+## Validation
 
-## Results output
-
-By default, results are written to `results/<benchmark>-<engine>.json`. You can override this path with `--results-output` when invoking the benchmark runner.
+`runners/validate_results.py` compares every engine's query result with
+the first engine's (same columns, same rows by key, numbers within a
+relative tolerance) and checks each engine's Parquet from the write
+benchmark against the schema and the CSV row counts.

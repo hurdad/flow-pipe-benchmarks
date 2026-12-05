@@ -1,61 +1,63 @@
+# TPC-H Q14 on flow-pipe: Parquet -> Arrow Acero (join) -> CSV.
+# runners/engines.py fills in ${lineitem}, ${part} and ${output}.
+#
+# lineitem streams through the flow as one table (see tpch_q1.yaml); part is
+# a side table the Acero stage loads itself when it is configured, because
+# a flow-pipe stage has a single input queue.
+name: tpch-q14
+execution:
+  mode: EXECUTION_MODE_JOB
+
 queues:
-  - name: lineitem_rows
-    capacity: 256
-
-  - name: part_rows
-    capacity: 256
-
-  - name: q14_result
-    capacity: 32
+  - name: lineitem
+    capacity: 2
+  - name: result
+    capacity: 2
 
 stages:
-  - name: lineitem_reader
+  - name: read_lineitem
     type: parquet_arrow_source
-    threads: 2
-    output_queue: lineitem_rows
-    config:
-      path: "data/tpch/sf10-parquet/lineitem.parquet"
-      common:
-        filesystem: FILE_SYSTEM_LOCAL
-        compression: COMPRESSION_AUTO
-
-  - name: part_reader
-    type: parquet_arrow_source
-    threads: 2
-    output_queue: part_rows
-    config:
-      path: "data/tpch/sf10-parquet/part.parquet"
-      common:
-        filesystem: FILE_SYSTEM_LOCAL
-        compression: COMPRESSION_AUTO
-
-  - name: q14_query
-    type: datafusion_sql_transform
-    threads: 4
-    input_queues:
-      - queue: lineitem_rows
-        table: lineitem
-      - queue: part_rows
-        table: part
-    output_queue: q14_result
-    config:
-      sql: |
-        SELECT
-          100.00 * sum(CASE
-            WHEN p_type LIKE 'PROMO%' THEN l_extendedprice * (1 - l_discount)
-            ELSE 0
-          END) / sum(l_extendedprice * (1 - l_discount)) AS promo_revenue
-        FROM lineitem
-        JOIN part ON l_partkey = p_partkey
-        WHERE l_shipdate >= DATE '1995-09-01'
-          AND l_shipdate < DATE '1995-10-01'
-
-  - name: q14_writer
-    type: parquet_arrow_sink
     threads: 1
-    input_queue: q14_result
+    output_queue: lineitem
     config:
-      path: "data/tpch/sf10-results/tpch_q14.parquet"
-      common:
-        filesystem: FILE_SYSTEM_LOCAL
-        compression: COMPRESSION_SNAPPY
+      path: "${lineitem}"
+      output_type: OUTPUT_TYPE_TABLE
+      columns: [l_partkey, l_extendedprice, l_discount, l_shipdate]
+
+  - name: q14
+    type: arrow_acero_transform
+    threads: 1
+    input_queue: lineitem
+    output_queue: result
+    config:
+      output_type: OUTPUT_TYPE_TABLE
+      steps:
+        - filter:
+            expr: "l_shipdate >= date '1995-09-01' AND l_shipdate < date '1995-10-01'"
+        - join:
+            table:
+              path: "${part}"
+              columns: [p_partkey, p_type]
+            left_keys: [l_partkey]
+            right_keys: [p_partkey]
+        - aggregate:
+            aggregates:
+              - function: sum
+                expr: "CASE WHEN p_type LIKE 'PROMO%' THEN l_extendedprice * (1 - l_discount) ELSE 0 END"
+                name: promo_revenue_sum
+              - function: sum
+                expr: "l_extendedprice * (1 - l_discount)"
+                name: revenue_sum
+        - project:
+            columns:
+              - name: promo_revenue
+                expr: "100.00 * promo_revenue_sum / revenue_sum"
+
+  - name: write_result
+    type: csv_arrow_sink
+    threads: 1
+    input_queue: result
+    config:
+      path: "${output}"
+      write_options:
+        include_header: true

@@ -1,100 +1,39 @@
 # How to Reproduce
 
-This guide walks through generating data, running pipelines, and capturing benchmark results.
+The supported way is the runner image (`docker/runner.Dockerfile`), which
+has all three engines; the README's quick start is the full sequence.
+This page explains each step.
 
-## Prerequisites
-
-- Python 3.9+ with `psutil` and `pyyaml` available.
-- A Flow-Pipe binary on your `PATH` (for Flow-Pipe runs).
-- Apache Spark (for Spark runs).
-- Alternatively, Docker + Docker Compose (for containerized runs).
-
-## 1) Generate TPC-H data
+## 1) Generate data
 
 ```bash
-scripts/generate_tpch.sh --scale 10
-scripts/generate_tpch.sh --scale 10 --chunks 8
-scripts/convert_tbl_to_csv.sh --input data/tpch/sf10 --output data/tpch/sf10
+scripts/generate_tpch.sh --scale 1                                   # dbgen (pinned commit) -> data/tpch/sf1/*.tbl
+scripts/convert_tbl_to_csv.sh --input data/tpch/sf1 --output data/tpch/sf1   # -> <table>.csv, '|'-delimited
+python scripts/prepare_parquet.py --scale 1                         # -> data/tpch/sf1-parquet/<table>.parquet
 ```
 
-## 2) Convert CSV to Parquet (optional but recommended)
+SF1 needs about 1 GB of CSV and 0.4 GB of Parquet; SF10 ten times that.
+The `.tbl` files can be deleted after conversion.
 
-Spark pipeline:
+## 2) Run benchmarks
 
 ```bash
-python -m runners.run_spark --pipeline csv_to_parquet
+python -m runners.run_benchmark --benchmark all --engine all --scale 1 --threads 8
+python -m runners.run_benchmark --benchmark tpch-q6 --engine flowpipe --engine duckdb --scale 1
 ```
 
-Flow-Pipe pipeline:
+Engine options: `--flowpipe-bin` (default `/opt/flow-pipe/bin/flow_runtime`),
+`--spark-submit`, `--spark-driver-memory`, `--duckdb-memory-limit`.
+
+## 3) Validate and report
 
 ```bash
-python -m runners.run_flowpipe --pipeline csv_to_parquet
+python -m runners.validate_results --scale 1
+python -m runners.report --scale 1
 ```
 
-## 3) Run benchmarks
+## Outside Docker
 
-Flow-Pipe example:
-
-```bash
-python -m runners.run_benchmark --benchmark tpch-q6 --engine flowpipe
-```
-
-Spark example:
-
-```bash
-python -m runners.run_benchmark --benchmark tpch-q6 --engine spark --spark-submit spark-submit --spark-master local[*]
-```
-
-### Running benchmarks in Docker
-
-If you prefer containerized runs, build the runner image and execute benchmarks using the binaries baked into the container.
-
-```bash
-docker compose -f docker/docker-compose.yaml build runner
-```
-
-Flow-Pipe in Docker:
-
-```bash
-docker compose -f docker/docker-compose.yaml run --rm runner \
-  --benchmark tpch-q6 \
-  --engine flowpipe \
-  --flowpipe-command-template /opt/flow-pipe/bin/flow-pipe
-```
-
-Spark in Docker:
-
-```bash
-docker compose -f docker/docker-compose.yaml run --rm runner \
-  --benchmark tpch-q6 \
-  --engine spark \
-  --spark-submit /opt/spark/bin/spark-submit \
-  --spark-master local[*]
-```
-
-The compose file mounts the repository into `/workspace` so input data and result JSONs are stored on the host filesystem.
-
-## 4) Validate Flow-Pipe vs Spark outputs
-
-After running both engines for the same pipeline, compare the output datasets to ensure they match. This uses Spark to read both outputs and validate row-level parity.
-
-```bash
-python -m runners.validate_results --pipeline tpch_q6
-```
-
-You can override output paths or adjust numeric tolerance if needed:
-
-```bash
-python -m runners.validate_results --pipeline tpch_q1 \
-  --flowpipe-output data/tpch/sf10-results/tpch_q1.parquet \
-  --spark-output data/tpch/sf10-results/tpch_q1 \
-  --tolerance 1e-6
-```
-
-## 5) Review results
-
-Result JSON files are written to `results/` by default. Each file includes command metadata and per-run metrics. Adjust `--results-output` to direct output elsewhere.
-
-## 6) Record environment details
-
-Capture hardware configuration (see `docs/hardware-setup.md`) and any configuration overrides used during the run to ensure results are comparable.
+Possible with flow-pipe and the stage plugins installed
+(`/opt/flow-pipe`), Java 17+, and `pip install -r requirements.txt`; pass
+`--flowpipe-bin` if `flow_runtime` lives elsewhere.

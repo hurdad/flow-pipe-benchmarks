@@ -1,27 +1,39 @@
-ARG FLOWPIPE_BASE=ghcr.io/hurdad/flow-pipe-runtime:latest
-ARG SPARK_BASE=apache/spark:3.5.8-scala2.12-java11-python3-r-ubuntu
+# One image with all three engines, so they run on the same OS, libraries
+# and CPU/memory limits:
+#   flow-pipe  flow_runtime + stage plugins (from the plugins runtime image)
+#   DuckDB     Python package
+#   Spark      PySpark (pip; bundles Spark) on OpenJDK 21
+# plus tpch-dbgen's build tools for generating data.
+ARG PLUGINS_IMAGE=ghcr.io/hurdad/flow-pipe-stage-plugins-runtime:main
+FROM ${PLUGINS_IMAGE}
 
-FROM ${FLOWPIPE_BASE} as flowpipe
-
-FROM ${SPARK_BASE} as spark
-
-FROM python:3.11-slim
+USER root
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends openjdk-11-jre-headless \
-    && rm -rf /var/lib/apt/lists/*
+ && apt-get install -y --no-install-recommends \
+      python3 python3-venv openjdk-21-jre-headless \
+      build-essential git ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir pyyaml psutil
+COPY requirements.txt /tmp/requirements.txt
+RUN python3 -m venv /opt/venv \
+ && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt \
+ && rm /tmp/requirements.txt
 
-COPY --from=flowpipe /opt/flow-pipe /opt/flow-pipe
-COPY --from=spark /opt/spark /opt/spark
+# HOME=/tmp: Spark and pip need a writable home under an arbitrary --user.
+ENV PATH="/opt/venv/bin:/opt/flow-pipe/bin:${PATH}" \
+    PYSPARK_PYTHON=/opt/venv/bin/python \
+    HOME=/tmp
 
-ENV PATH="/opt/flow-pipe/bin:/opt/spark/bin:${PATH}" \
-    SPARK_HOME="/opt/spark" \
-    FLOWPIPE_BIN="/opt/flow-pipe/bin/flow-pipe"
+# JAVA_HOME without hard-coding the architecture (amd64 / arm64).
+RUN ln -sfn "$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")" /usr/lib/jvm/default-java
+ENV JAVA_HOME=/usr/lib/jvm/default-java
 
 WORKDIR /workspace
 COPY . /workspace
 
-ENTRYPOINT ["python", "-m", "runners.run_benchmark"]
-CMD ["--help"]
+# The plugins image runs flow_runtime as its entrypoint and uid 65532;
+# here the entrypoint is a shell command and the caller picks the user
+# (docker compose passes the host uid so data/ and results/ stay yours).
+ENTRYPOINT []
+CMD ["python", "-m", "runners.run_benchmark", "--help"]

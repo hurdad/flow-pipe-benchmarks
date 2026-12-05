@@ -8,7 +8,7 @@ Usage: generate_tpch.sh [--scale <factor>] [--chunks <count>] [--output <dir>] [
 Generates TPC-H .tbl files using tpch-dbgen and writes them to an output directory.
 
 Options:
-  --scale      Scale factor for data generation. Defaults to 10.
+  --scale      Scale factor for data generation. Defaults to 1.
   --chunks     Number of chunks to generate. Defaults to 1 (no chunking).
   --output     Output directory for .tbl files. Defaults to data/tpch/sf<scale>.
   --dbgen-dir  Directory containing the tpch-dbgen source/build. Defaults to third_party/tpch-dbgen.
@@ -16,7 +16,10 @@ Options:
 USAGE
 }
 
-scale_factor="10"
+scale_factor="1"
+# tpch-dbgen pinned to a known commit (github.com/electrum/tpch-dbgen).
+dbgen_repo="https://github.com/electrum/tpch-dbgen.git"
+dbgen_commit="32f1c1b92d1664dba542e927d23d86ffa57aa253"
 chunks="1"
 output_dir=""
 dbgen_dir=""
@@ -72,11 +75,15 @@ mkdir -p "$output_dir"
 if [[ ! -x "$dbgen_dir/dbgen" ]]; then
   if [[ ! -d "$dbgen_dir" ]]; then
     echo "Cloning tpch-dbgen into $dbgen_dir"
-    git clone https://github.com/electrum/tpch-dbgen.git "$dbgen_dir"
+    git clone "$dbgen_repo" "$dbgen_dir"
+    git -C "$dbgen_dir" checkout --quiet "$dbgen_commit"
   fi
 
   echo "Building tpch-dbgen"
-  (cd "$dbgen_dir" && make)
+  # dbgen is pre-C99 code (K&R prototypes); GCC 15+ defaults to C23,
+  # where f() means "no arguments", and rejects it. _DEFAULT_SOURCE
+  # declares strdup() despite its _POSIX_SOURCE.
+  (cd "$dbgen_dir" && make -j"$(nproc)" CC="gcc -std=gnu17 -D_DEFAULT_SOURCE")
 fi
 
 if [[ ! -x "$dbgen_dir/dbgen" ]]; then
@@ -118,7 +125,7 @@ generate_chunk() {
   fi
 
   for tbl_file in "${files[@]}"; do
-    chmod 777 "$tbl_file"
+    chmod 644 "$tbl_file"
     mv "$tbl_file" "$chunk_output_dir/"
     echo "Wrote $(basename "$tbl_file") to $chunk_output_dir"
   done
@@ -133,6 +140,7 @@ if [[ "$chunks" -gt 1 ]]; then
 TPC-H data generated at: $output_dir (chunked into chunk-<n> subdirectories)
 To convert to CSV per chunk:
   $script_dir/convert_tbl_to_csv.sh --input "$output_dir/chunk-1" --output "$output_dir/chunk-1"
+(the benchmarks read the unchunked layout; chunks are for generating very large scales in parallel)
 EOF
 else
   cat <<EOF

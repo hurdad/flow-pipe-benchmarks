@@ -1,6 +1,8 @@
 import argparse
+
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, expr, lit, sum as sum_
+from pyspark.sql.functions import col, expr, lit
+from pyspark.sql.functions import sum as sum_
 from pyspark.sql.types import (
     DateType,
     DoubleType,
@@ -54,13 +56,7 @@ def part_schema():
 def read_table(spark, path, schema, fmt, delimiter):
     if fmt == "parquet":
         return spark.read.parquet(path)
-    return (
-        spark.read.format("csv")
-        .option("delimiter", delimiter)
-        .option("header", "false")
-        .schema(schema)
-        .load(path)
-    )
+    return spark.read.format("csv").option("delimiter", delimiter).option("header", "false").schema(schema).load(path)
 
 
 def main():
@@ -78,28 +74,22 @@ def main():
     part = read_table(spark, args.part, part_schema(), args.format, args.delimiter)
 
     filtered = lineitem.filter(
-        (col("l_shipdate") >= lit("1995-09-01").cast("date"))
-        & (col("l_shipdate") < lit("1995-10-01").cast("date"))
+        (col("l_shipdate") >= lit("1995-09-01").cast("date")) & (col("l_shipdate") < lit("1995-10-01").cast("date"))
     )
 
     joined = filtered.join(part, filtered.l_partkey == part.p_partkey, "inner")
-    promo_revenue = (
-        joined.select(
-            sum_(
-                expr(
-                    "CASE WHEN p_type LIKE 'PROMO%' "
-                    "THEN l_extendedprice * (1 - l_discount) ELSE 0 END"
-                )
-            ).alias("promo_sum"),
-            sum_(col("l_extendedprice") * (1 - col("l_discount"))).alias("total_sum"),
-        )
-        .select((col("promo_sum") * 100.0 / col("total_sum")).alias("promo_revenue"))
-    )
+    promo_revenue = joined.select(
+        sum_(expr("CASE WHEN p_type LIKE 'PROMO%' THEN l_extendedprice * (1 - l_discount) ELSE 0 END")).alias(
+            "promo_sum"
+        ),
+        sum_(col("l_extendedprice") * (1 - col("l_discount"))).alias("total_sum"),
+    ).select((col("promo_sum") * 100.0 / col("total_sum")).alias("promo_revenue"))
 
     if args.output_format == "parquet":
         promo_revenue.write.mode("overwrite").parquet(args.output)
     else:
-        promo_revenue.write.mode("overwrite").option("header", True).csv(args.output)
+        # One part file: the result is a few rows.
+        promo_revenue.coalesce(1).write.mode("overwrite").option("header", True).csv(args.output)
 
     spark.stop()
 

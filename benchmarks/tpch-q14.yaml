@@ -1,15 +1,9 @@
 name: tpch-q14
+description: "TPC-H Q14 (promotion effect): filter lineitem, join part, aggregate."
 
-dataset: tpch-sf10
-
+# Scale factor and data location come from the command line
+# (run_benchmark --scale, --data-dir); every engine reads the same files.
 pipeline: tpch_q14
-
-metrics:
-  - throughput_rows
-  - throughput_mb
-  - cpu_percent
-  - peak_rss
-  - stage_latency
 
 runs:
   warmup: 1

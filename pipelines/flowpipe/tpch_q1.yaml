@@ -1,52 +1,71 @@
-queues:
-  - name: lineitem_rows
-    capacity: 256
+# TPC-H Q1 on flow-pipe: Parquet -> Arrow Acero -> CSV.
+# runners/engines.py fills in ${lineitem} and ${output}.
+#
+# The source passes lineitem as one Arrow table (OUTPUT_TYPE_TABLE): a
+# flow-pipe transform has no end-of-input signal, so the aggregation must
+# see the whole table in one payload. Only the columns Q1 uses are read.
+name: tpch-q1
+execution:
+  mode: EXECUTION_MODE_JOB
 
-  - name: q1_result
-    capacity: 64
+queues:
+  - name: lineitem
+    capacity: 2
+  - name: result
+    capacity: 2
 
 stages:
-  - name: lineitem_reader
+  - name: read_lineitem
     type: parquet_arrow_source
-    threads: 2
-    output_queue: lineitem_rows
-    config:
-      path: "data/tpch/sf10-parquet/lineitem.parquet"
-      common:
-        filesystem: FILE_SYSTEM_LOCAL
-        compression: COMPRESSION_AUTO
-
-  - name: q1_query
-    type: datafusion_sql_transform
-    threads: 4
-    input_queues:
-      - queue: lineitem_rows
-        table: lineitem
-    output_queue: q1_result
-    config:
-      sql: |
-        SELECT
-          l_returnflag,
-          l_linestatus,
-          sum(l_quantity) AS sum_qty,
-          sum(l_extendedprice) AS sum_base_price,
-          sum(l_extendedprice * (1 - l_discount)) AS sum_disc_price,
-          sum(l_extendedprice * (1 - l_discount) * (1 + l_tax)) AS sum_charge,
-          avg(l_quantity) AS avg_qty,
-          avg(l_extendedprice) AS avg_price,
-          avg(l_discount) AS avg_disc,
-          count(*) AS count_order
-        FROM lineitem
-        WHERE l_shipdate <= DATE '1998-09-02'
-        GROUP BY l_returnflag, l_linestatus
-        ORDER BY l_returnflag, l_linestatus
-
-  - name: q1_writer
-    type: parquet_arrow_sink
     threads: 1
-    input_queue: q1_result
+    output_queue: lineitem
     config:
-      path: "data/tpch/sf10-results/tpch_q1.parquet"
-      common:
-        filesystem: FILE_SYSTEM_LOCAL
-        compression: COMPRESSION_SNAPPY
+      path: "${lineitem}"
+      output_type: OUTPUT_TYPE_TABLE
+      columns: [l_returnflag, l_linestatus, l_quantity, l_extendedprice, l_discount, l_tax, l_shipdate]
+
+  - name: q1
+    type: arrow_acero_transform
+    threads: 1
+    input_queue: lineitem
+    output_queue: result
+    config:
+      output_type: OUTPUT_TYPE_TABLE
+      steps:
+        - filter:
+            expr: "l_shipdate <= date '1998-09-02'"
+        - project:
+            columns:
+              - expr: l_returnflag
+              - expr: l_linestatus
+              - expr: l_quantity
+              - expr: l_extendedprice
+              - expr: l_discount
+              - name: disc_price
+                expr: "l_extendedprice * (1 - l_discount)"
+              - name: charge
+                expr: "disc_price * (1 + l_tax)"
+        - aggregate:
+            keys: [l_returnflag, l_linestatus]
+            aggregates:
+              - {function: sum, expr: l_quantity, name: sum_qty}
+              - {function: sum, expr: l_extendedprice, name: sum_base_price}
+              - {function: sum, expr: disc_price, name: sum_disc_price}
+              - {function: sum, expr: charge, name: sum_charge}
+              - {function: avg, expr: l_quantity, name: avg_qty}
+              - {function: avg, expr: l_extendedprice, name: avg_price}
+              - {function: avg, expr: l_discount, name: avg_disc}
+              - {function: count_all, name: count_order}
+        - order_by:
+            keys:
+              - field: l_returnflag
+              - field: l_linestatus
+
+  - name: write_result
+    type: csv_arrow_sink
+    threads: 1
+    input_queue: result
+    config:
+      path: "${output}"
+      write_options:
+        include_header: true
