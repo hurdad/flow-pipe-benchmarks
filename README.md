@@ -28,8 +28,23 @@ row counts.
 
 ## Latest results
 
-[docs/results/sf1.md](docs/results/sf1.md): TPC-H SF1, warm and cold page
-cache, all three engines.
+- [docs/results/sf100.md](docs/results/sf100.md): TPC-H SF100 (106 GB of
+  CSV), warm and cold page cache, all three engines, with findings.
+- [docs/results/sf1.md](docs/results/sf1.md): TPC-H SF1, warm and cold page
+  cache, all three engines.
+
+Warm-cache medians, seconds (8 threads each):
+
+| Benchmark | SF | DuckDB | flow-pipe | Spark |
+|---|---:|---:|---:|---:|
+| CSV -> Parquet, 8 tables | 1 | 1.55 | 2.57 | 9.88 |
+| | 100 | 125.4 | 326.8 | 320.7 |
+| Q1 | 1 | 0.13 | 0.54 | 5.80 |
+| | 100 | 2.36 | 110.3 | 17.0 |
+| Q6 | 1 | 0.11 | 0.28 | 5.27 |
+| | 100 | 1.22 | 17.4 | 9.93 |
+| Q14 | 1 | 0.13 | 0.32 | 5.81 |
+| | 100 | 2.34 | 22.5 | 13.97 |
 
 ## Quick start (Docker, SF1)
 
