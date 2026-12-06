@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.csv as pcsv
-import pyarrow.parquet as pq
+import pyarrow.dataset as ds
 
 from runners import engines
 from runners.tpch import TABLES, Layout, schema
@@ -95,8 +95,16 @@ def compare_tables(a: pa.Table, b: pa.Table, keys: list[str], rel_tol: float) ->
 
 
 def count_csv_rows(path: Path) -> int:
+    """Data rows: newlines, plus a final line without one. dbgen writes no
+    blank lines, so blank lines are not skipped (counting blocks, not
+    lines, keeps this fast on SF100's 100+ GB)."""
+    rows = 0
+    last = b"\n"
     with path.open("rb") as handle:
-        return sum(1 for line in handle if line.strip())
+        while block := handle.read(64 << 20):
+            rows += block.count(b"\n")
+            last = block[-1:]
+    return rows + (0 if last == b"\n" else 1)
 
 
 def check_csv_to_parquet(layout: Layout, engine: str, csv_rows: dict[str, int]) -> list[str]:
@@ -109,21 +117,29 @@ def check_csv_to_parquet(layout: Layout, engine: str, csv_rows: dict[str, int]) 
         if path is None:
             problems.append(f"{table}: no output in {out_dir}")
             continue
-        t = pq.read_table(path)
+        # Schema and row count from the Parquet metadata: reading the tables
+        # would need tens of GB at SF100.
+        try:
+            dataset = ds.dataset(path, format="parquet")
+            file_schema = dataset.schema
+            num_rows = dataset.count_rows()
+        except (OSError, pa.ArrowException) as exc:
+            problems.append(f"{table}: unreadable output {path}: {exc}")
+            continue
         expected = schema()[table]
         names = [c for c, _ in expected]
-        if t.column_names != names:
-            problems.append(f"{table}: columns {t.column_names} != {names}")
+        if file_schema.names != names:
+            problems.append(f"{table}: columns {file_schema.names} != {names}")
             continue
-        for (col, typ), field in zip(expected, t.schema, strict=True):
+        for (col, typ), field in zip(expected, file_schema, strict=True):
             want = _ARROW_TYPES[typ]
             got = field.type
             if pa.types.is_large_string(got):
                 got = pa.string()
             if got != want:
                 problems.append(f"{table}.{col}: type {field.type} != {want}")
-        if t.num_rows != csv_rows[table]:
-            problems.append(f"{table}: {t.num_rows} rows, CSV has {csv_rows[table]}")
+        if num_rows != csv_rows[table]:
+            problems.append(f"{table}: {num_rows} rows, CSV has {csv_rows[table]}")
     return problems
 
 

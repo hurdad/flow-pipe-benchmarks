@@ -83,3 +83,16 @@ def test_metrics_wall_time_is_not_rounded_to_the_sample_interval():
         [sys.executable, "-c", "import time; time.sleep(0.23)"], sample_interval_s=0.2
     )
     assert 0.23 <= m.duration_s < 0.37  # was rounded up to 0.4 before
+
+
+def test_report_shows_failed_runs_last():
+    failed = {
+        **_result("flowpipe", 0, "warm"),
+        "median": None,
+        "results": [],
+        "error": "exited -9 (killed: out of memory?)",
+    }
+    text = report.render([failed, _result("duckdb", 1.0)])
+    rows = [line for line in text.splitlines() if line.startswith("| tpch-q6")]
+    assert "duckdb" in rows[0] and "1.00×" in rows[0]
+    assert "flowpipe" in rows[1] and "failed: exited -9" in rows[1]

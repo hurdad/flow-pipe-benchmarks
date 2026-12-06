@@ -18,7 +18,8 @@ def _fmt(value, spec: str) -> str:
 def render(results: list[dict]) -> str:
     """One table per cache mode (warm first), engines fastest-first per benchmark."""
     lines = []
-    first = results[0]
+    ok = [r for r in results if r.get("median")]
+    first = ok[0] if ok else results[0]
     lines.append(
         f"TPC-H SF{first['scale']}, {first['threads']} threads per engine, "
         f"median of {len(first['results'])} measured runs.\n"
@@ -32,10 +33,16 @@ def render(results: list[dict]) -> str:
         )
         lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
         for b in sorted({r["benchmark"] for r in subset}):
-            rows = sorted((r for r in subset if r["benchmark"] == b), key=lambda r: r["median"]["duration_s"])
-            fastest = rows[0]["median"]["duration_s"]
+            rows = sorted(
+                (r for r in subset if r["benchmark"] == b),
+                key=lambda r: (r.get("median") is None, r["median"]["duration_s"] if r.get("median") else 0),
+            )
+            fastest = rows[0]["median"]["duration_s"] if rows[0].get("median") else None
             for r in rows:
-                m = r["median"]
+                m = r.get("median")
+                if not m:
+                    lines.append(f"| {b} | {r['engine']} | failed: {r.get('error', '?')} | | | | | |")
+                    continue
                 lines.append(
                     f"| {b} | {r['engine']} | {_fmt(m['duration_s'], '.2f')} | "
                     f"{m['duration_s'] / fastest:.2f}× | {_fmt(m['cpu_s'], '.1f')} | "

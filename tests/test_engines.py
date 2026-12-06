@@ -130,3 +130,37 @@ def test_every_benchmark_definition_loads():
         assert b["pipeline"] in engines.PIPELINES, f
         assert b["name"] and b["description"]
         assert b["runs"]["measured"] >= 1
+
+
+def test_spill_dirs_are_on_the_data_disk(settings):
+    tmp = settings.layout.tmp_dir
+    assert tmp == settings.layout.data_dir / "tmp"
+    spark = engines.build("spark", "tpch_q1", settings).command
+    assert f"spark.local.dir={tmp / 'spark'}" in spark
+    duck = engines.build("duckdb", "tpch_q1", settings).command
+    assert duck[duck.index("--temp-directory") + 1] == str(tmp / "duckdb")
+
+
+def test_run_benchmark_records_failures_and_continues(tmp_path, monkeypatch, capsys):
+    from runners import run_benchmark
+
+    calls = []
+
+    def fake_run_engine(benchmark, name, engine, settings, out_dir, timeout_s, cache):
+        calls.append((engine, cache))
+        if engine == "flowpipe":
+            raise RuntimeError("flowpipe x exited -9 (killed: out of memory?)\nlog tail")
+        return {"median": {"duration_s": 1.0}}
+
+    monkeypatch.setattr(run_benchmark, "run_engine", fake_run_engine)
+    monkeypatch.setattr(run_benchmark, "engine_version", lambda engine, settings: engine)
+    rc = run_benchmark.main(
+        ["--benchmark", "tpch-q6", "--engine", "flowpipe", "--engine", "duckdb", "--results-dir", str(tmp_path)]
+    )
+    assert rc == 1
+    assert calls == [("flowpipe", "warm"), ("flowpipe", "cold"), ("duckdb", "warm"), ("duckdb", "cold")]
+    import json
+
+    failed = json.loads((tmp_path / "sf1" / "tpch-q6-flowpipe-warm.json").read_text())
+    assert failed["median"] is None and "out of memory" in failed["error"]
+    assert "FAILED" in capsys.readouterr().err

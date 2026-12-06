@@ -41,3 +41,26 @@ def test_prepare_parquet_types(tmp_path):
     assert t.num_rows == 2
     assert str(t.schema.field("r_regionkey").type) == "int64"
     assert t["r_comment"][0].as_py() == "lar deposits, blithely"
+
+
+def test_convert_joins_chunks_in_order(tmp_path):
+    for i, rows in ((1, "1|a|\n2|b|\n"), (2, "3|c|\n"), (10, "4|d|\n")):
+        (tmp_path / f"t.tbl.{i}").write_text(rows)
+    (tmp_path / "n.tbl").write_text("0|x|\n")
+    subprocess.run(
+        [
+            "bash",
+            str(ROOT / "scripts" / "convert_tbl_to_csv.sh"),
+            "--input",
+            str(tmp_path),
+            "--output",
+            str(tmp_path),
+            "--jobs",
+            "2",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    assert (tmp_path / "t.csv").read_text() == "1|a\n2|b\n3|c\n4|d\n"
+    assert (tmp_path / "n.csv").read_text() == "0|x\n"
+    assert not list(tmp_path.glob("*.csvpart*"))

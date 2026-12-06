@@ -24,6 +24,7 @@ def main(argv=None) -> int:
     parser.add_argument("--sql", required=True, help="SQL script")
     parser.add_argument("--threads", type=int, help="DuckDB worker threads")
     parser.add_argument("--memory-limit", help="DuckDB memory_limit, e.g. 24GB")
+    parser.add_argument("--temp-directory", help="Where DuckDB spills when over its memory limit")
     parser.add_argument("--var", action="append", default=[], metavar="NAME=VALUE")
     args = parser.parse_args(argv)
 
@@ -42,6 +43,9 @@ def main(argv=None) -> int:
         con.execute(f"SET threads = {int(args.threads)}")
     if args.memory_limit:
         con.execute("SET memory_limit = ?", [args.memory_limit])
+    if args.temp_directory:
+        Path(args.temp_directory).mkdir(parents=True, exist_ok=True)
+        con.execute("SET temp_directory = ?", [args.temp_directory])
     con.execute(sql)
     con.close()
     return 0

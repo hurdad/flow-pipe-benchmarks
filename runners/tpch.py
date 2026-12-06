@@ -43,6 +43,11 @@ class Layout:
     def parquet_dir(self) -> Path:
         return self.data_dir / f"sf{self.scale}-parquet"
 
+    @property
+    def tmp_dir(self) -> Path:
+        """Scratch / spill space for the engines, on the data disk."""
+        return self.data_dir / "tmp"
+
     def csv(self, table: str) -> Path:
         return self.csv_dir / f"{table}.csv"
 

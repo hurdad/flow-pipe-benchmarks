@@ -106,8 +106,22 @@ def test_validate_fails_when_nothing_found(tmp_path, capsys):
 
 def test_count_csv_rows(tmp_path):
     p = tmp_path / "x.csv"
-    p.write_text("a|b\nc|d\n\n")
+    p.write_text("a|b\nc|d\n")
     assert v.count_csv_rows(p) == 2
+    p.write_text("a|b\nc|d")  # no final newline
+    assert v.count_csv_rows(p) == 2
+    p.write_text("")
+    assert v.count_csv_rows(p) == 0
+
+
+def test_unreadable_parquet_is_a_problem_not_a_crash(tmp_path):
+    layout = Layout(tmp_path, "1")
+    _write_engine_output(layout, "flowpipe")
+    out = v.engines.output_path(layout, "flowpipe", "csv_to_parquet")
+    (out / "lineitem.parquet").write_bytes(b"PAR1 truncated by an OOM kill")
+    problems = v.check_csv_to_parquet(layout, "flowpipe", {table: 1 for table in TABLES})
+    assert any("lineitem: unreadable output" in p for p in problems)
+    assert len(problems) == 1
 
 
 @pytest.mark.parametrize("bad", [pa.int64()])

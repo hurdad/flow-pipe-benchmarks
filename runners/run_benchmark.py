@@ -113,6 +113,7 @@ def run_engine(
             out.parent.mkdir(parents=True, exist_ok=True)
         for d in cmd.output_dirs:
             d.mkdir(parents=True, exist_ok=True)
+        settings.layout.tmp_dir.mkdir(parents=True, exist_ok=True)
         if kind == "run" and cache == "cold":
             page_cache.evict(cmd.inputs)
         resident = page_cache.resident_fraction(cmd.inputs)
@@ -128,7 +129,13 @@ def run_engine(
         )
         if m.return_code != 0:
             tail = log.read_text(errors="replace").splitlines()[-30:]
-            raise RuntimeError(f"{engine} {name} exited {m.return_code}; log {log}:\n" + "\n".join(tail))
+            # -9: SIGKILL, which is what the kernel's OOM killer sends when
+            # the container reaches its memory limit.
+            why = " (killed: out of memory?)" if m.return_code == -9 else ""
+            raise RuntimeError(
+                f"{engine} {name} exited {m.return_code}{why} after {m.duration_s:.1f} s, peak "
+                f"{m.peak_rss_mb:.0f} MB; log {log}:\n" + "\n".join(tail)
+            )
         if kind == "run":
             results.append({**asdict(m), "inputs_cached_before": round(resident, 4)})
 
@@ -206,6 +213,8 @@ def main(argv=None) -> int:
         duckdb_memory_limit=args.duckdb_memory_limit,
     )
 
+    failures: list[str] = []
+    out_dir.mkdir(parents=True, exist_ok=True)
     for name in names:
         path = resolve_benchmark_path(name)
         if not path.exists():
@@ -222,13 +231,36 @@ def main(argv=None) -> int:
         caches = CACHE_MODES if args.cache == "both" else (args.cache,)
         for engine in engine_list:
             for cache in caches:
-                payload = run_engine(benchmark, bench_name, engine, settings, out_dir, args.timeout, cache)
                 target = out_dir / f"{bench_name}-{engine}-{cache}.json"
+                try:
+                    payload = run_engine(benchmark, bench_name, engine, settings, out_dir, args.timeout, cache)
+                except (RuntimeError, TimeoutError) as exc:
+                    # Record the failure and go on with the other engines and
+                    # benchmarks; the report shows it and the exit code is 1.
+                    failures.append(f"{bench_name} {engine} {cache}")
+                    print(f"[{engine}] {bench_name} {cache}: FAILED: {exc}", file=sys.stderr, flush=True)
+                    payload = {
+                        "benchmark": bench_name,
+                        "engine": engine,
+                        "cache": cache,
+                        "scale": settings.layout.scale,
+                        "threads": settings.threads,
+                        "engine_version": engine_version(engine, settings),
+                        "error": str(exc).splitlines()[0],
+                        "error_detail": str(exc),
+                        "results": [],
+                        "median": None,
+                    }
+                    target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                    continue
                 target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
                 print(
                     f"[{engine}] {bench_name} {cache}: median {payload['median']['duration_s']:.2f} s -> {target}",
                     flush=True,
                 )
+    if failures:
+        print("FAILED: " + "; ".join(failures), file=sys.stderr)
+        return 1
     return 0
 
 

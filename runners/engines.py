@@ -220,7 +220,17 @@ def duckdb_command(s: Settings, pipeline: str) -> EngineCommand:
         ]
         generated = []
         output_dirs = []
-    command = [sys.executable, "-m", "runners.duckdb_exec", "--sql", str(sql_path), "--threads", str(s.threads)]
+    command = [
+        sys.executable,
+        "-m",
+        "runners.duckdb_exec",
+        "--sql",
+        str(sql_path),
+        "--threads",
+        str(s.threads),
+        "--temp-directory",
+        str(layout.tmp_dir / "duckdb"),
+    ]
     if s.duckdb_memory_limit:
         command += ["--memory-limit", s.duckdb_memory_limit]
     for v in variables:
@@ -250,6 +260,11 @@ def spark_command(s: Settings, pipeline: str) -> EngineCommand:
         f"spark.sql.shuffle.partitions={s.threads}",
         "--conf",
         "spark.ui.enabled=false",
+        # Shuffle/spill files on the data disk, not the container's /tmp.
+        "--conf",
+        f"spark.local.dir={layout.tmp_dir / 'spark'}",
+        "--conf",
+        f"spark.driver.extraJavaOptions=-Djava.io.tmpdir={layout.tmp_dir / 'spark'}",
         str(script),
     ]
     if pipeline == "csv_to_parquet":

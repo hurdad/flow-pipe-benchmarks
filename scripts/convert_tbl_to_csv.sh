@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: convert_tbl_to_csv.sh --input <tbl_dir> --output <csv_dir> [--input-delim <char>] [--output-delim <char>]
+Usage: convert_tbl_to_csv.sh --input <tbl_dir> --output <csv_dir> [--input-delim <char>] [--output-delim <char>] [--jobs <n>]
 
 Converts TPC-H .tbl files (pipe-delimited with a trailing delimiter) into
 <table>.csv files without the trailing delimiter. The output stays
@@ -15,6 +15,7 @@ Options:
   --output        Directory where converted files will be written.
   --input-delim   Input delimiter character. Defaults to '|'.
   --output-delim  Output delimiter character. Defaults to '|'.
+  --jobs          Files converted at the same time. Defaults to nproc.
   -h, --help      Show this help message.
 USAGE
 }
@@ -23,6 +24,7 @@ input_dir=""
 output_dir=""
 input_delim="|"
 output_delim="|"
+jobs=$(nproc)
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -40,6 +42,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --output-delim)
       output_delim="$2"
+      shift 2
+      ;;
+    --jobs)
+      jobs="$2"
       shift 2
       ;;
     -h|--help)
@@ -73,30 +79,66 @@ fi
 mkdir -p "$output_dir"
 
 shopt -s nullglob
-files=("$input_dir"/*.tbl)
+
+# One awk per input file, run in parallel (--jobs), then the pieces of a
+# chunked table (<table>.tbl.<n>) are joined in chunk order.
+convert_one() {
+  local src="$1" dst="$2"
+  if [[ "$input_delim" == "$output_delim" ]]; then
+    # Same delimiter: only drop the trailing one (much faster than
+    # rebuilding every record).
+    sed "s/[$input_delim]\$//" "$src" > "$dst"
+  else
+    awk -v input_delim="$input_delim" -v output_delim="$output_delim" '
+      BEGIN {
+        escaped = input_delim
+        gsub(/[][\\.^$*+?()|{}]/, "\\\\&", escaped)
+        FS = escaped
+        OFS = output_delim
+      }
+      {
+        # Drop the trailing delimiter dbgen writes after the last column.
+        if (substr($0, length($0), 1) == input_delim) {
+          $0 = substr($0, 1, length($0) - 1)
+        }
+        $1 = $1
+        print
+      }
+    ' "$src" > "$dst"
+  fi
+}
+
+files=("$input_dir"/*.tbl "$input_dir"/*.tbl.*)
 if [[ ${#files[@]} -eq 0 ]]; then
   echo "No .tbl files found in $input_dir" >&2
   exit 1
 fi
 
+pids=()
 for tbl_file in "${files[@]}"; do
-  base_name=$(basename "${tbl_file%.tbl}")
-  output_file="$output_dir/${base_name}.csv"
-  awk -v input_delim="$input_delim" -v output_delim="$output_delim" '
-    BEGIN {
-      escaped = input_delim
-      gsub(/[][\\.^$*+?()|{}]/, "\\\\&", escaped)
-      FS = escaped
-      OFS = output_delim
-    }
-    {
-      # Drop the trailing delimiter dbgen writes after the last column.
-      if (substr($0, length($0), 1) == input_delim) {
-        $0 = substr($0, 1, length($0) - 1)
-      }
-      $1 = $1
-      print
-    }
-  ' "$tbl_file" > "$output_file"
-  echo "Converted $tbl_file -> $output_file"
- done
+  name=$(basename "$tbl_file")
+  while [[ $(jobs -rp | wc -l) -ge $jobs ]]; do
+    wait -n
+  done
+  convert_one "$tbl_file" "$output_dir/${name/.tbl/.csvpart}" &
+  pids+=($!)
+done
+failed=0
+for pid in "${pids[@]}"; do
+  wait "$pid" || failed=1
+done
+[[ "$failed" -eq 0 ]] || { echo "conversion failed" >&2; exit 1; }
+
+tables=$(for f in "${files[@]}"; do b=$(basename "$f"); echo "${b%%.tbl*}"; done | sort -u)
+for table in $tables; do
+  out="$output_dir/$table.csv"
+  if [[ -f "$output_dir/$table.csvpart" ]]; then
+    mv "$output_dir/$table.csvpart" "$out"
+  else
+    # Chunk order: <table>.csvpart.1, .2, ... .10 (numeric sort).
+    mapfile -t parts < <(ls "$output_dir/$table.csvpart."* | sort -t. -k3,3n)
+    cat "${parts[@]}" > "$out"
+    rm -f "${parts[@]}"
+  fi
+  echo "Converted $table -> $out ($(wc -l < "$out") rows)"
+done
