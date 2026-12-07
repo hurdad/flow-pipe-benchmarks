@@ -25,6 +25,12 @@ ENV PATH="/opt/venv/bin:/opt/flow-pipe/bin:${PATH}" \
     PYSPARK_PYTHON=/opt/venv/bin/python \
     HOME=/tmp
 
+# Hadoop's login needs an /etc/passwd entry for the running uid, or Spark fails
+# with "invalid null input: name" (CI runs as uid 1001, which the image lacks).
+# Same approach as Spark's own image: the entrypoint adds the entry at start.
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod 0755 /usr/local/bin/entrypoint.sh && chmod 0666 /etc/passwd
+
 # JAVA_HOME without hard-coding the architecture (amd64 / arm64).
 RUN ln -sfn "$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")" /usr/lib/jvm/default-java
 ENV JAVA_HOME=/usr/lib/jvm/default-java
@@ -33,7 +39,8 @@ WORKDIR /workspace
 COPY . /workspace
 
 # The plugins image runs flow_runtime as its entrypoint and uid 65532;
-# here the entrypoint is a shell command and the caller picks the user
-# (docker compose passes the host uid so data/ and results/ stay yours).
-ENTRYPOINT []
+# here the entrypoint only adds the passwd entry, then runs the command, and
+# the caller picks the user (docker compose passes the host uid so data/ and
+# results/ stay yours).
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["python", "-m", "runners.run_benchmark", "--help"]
